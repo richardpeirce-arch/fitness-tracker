@@ -1,18 +1,17 @@
 'use client'
 import { useState, useEffect, useRef } from 'react'
 import styles from './page.module.css'
+import NewExercisePanel from './components/NewExercisePanel'
+import ProgrammeDay, { defaultDraft } from './components/ProgrammeDay'
+import {
+  CARDIO_TYPES, CARDIO_ZONES, MEASURE_LABEL, categoriesFrom, namesInCategory, findLibrary, measureOf,
+  fmtFigures, fmtCardio, fmtDate, listDays, buildDayRows, programmeContext,
+} from './lib/exercises'
 
-const EXERCISES = {
-  Push: ['Arnold press','Bench press (DB)','Bench press (BB)','Cable fly','Chest fly (DB)','Chest fly (Machine)','Chest press (machine)','Dumbbell press','Incline bench press (DB)','Incline bench press (BB)','Incline dumbbell press','Lateral raise','Overhead press (DB)','Overhead press (BB)','Pushups','Shoulder press (DB)','Shoulder press (BB)','Tricep dips','Tricep pushdown','Overhead tricep extension (DB)','Overhead tricep extension (Cable)','Front raise'],
-  Pull: ['Banded pull aparts','Barbell row','Bicep curl (DB)','Bicep curl (BB)','Cable row','Chin-up','Draw a sword','Dumbbell row','Face pull','Hammer curl','Incline curl','Inverted row','Lat pulldown','Preacher curl (DB)','Preacher curl (BB)','Pull-up','Seated cable row','Single-arm row'],
-  Legs: ['Bulgarian split squat (DB)','Bulgarian split squat (BB)','Calf raise (DB)','Calf raise (Machine)','Deadlift (BB)','Deadlift (DB)','Goblet squat','Glute bridge (BB)','Glute bridge (DB)','Hip thrust (BB)','Hip thrust (DB)','Leg curl','Leg extension','Leg press','Lunges (DB)','Lunges (BB)','Romanian deadlift (BB)','Romanian deadlift (DB)','Split squat (DB)','Split squat (BB)','Squat (BB)','Squat (DB)','Step-up (DB)','Step-up (BB)','Sumo deadlift (BB)','Sumo deadlift (DB)'],
-  Core: ['Ab wheel','Bird dog','Cable crunch','Dead bug','Dragon flag','Hanging knee raise','Hanging leg raise','L-sit','Pallof press','Plank','Russian twist','Side plank','Suitcase carry','Toes to bar','Woodchop'],
-}
-
-const CARDIO_TYPES = ['Treadmill','Bike','Rower','Ski erg','Cross trainer','Outdoor run','Outdoor cycle','Swimming','Other']
-const CARDIO_ZONES = ['Zone 1 — Recovery','Zone 2 — Easy / fat-burning','Zone 3 — Moderate / steady','Zone 4 — Hard / threshold','Zone 5 — Max / intervals','Mixed / circuit']
+// Exercise names, categories and measures live in the ExerciseLibrary tab of the Sheet.
 const PILATES_FOCUS = ['Full body','Core focus','Legs focus','Upper body focus','Glutes focus']
-const CATEGORIES = ['Push','Pull','Legs','Core']
+const AMOUNT_PLACEHOLDER = { reps: '10', seconds: '30', metres: '20' }
+const EMPTY_EX_DRAFT = { category: 'Push', name: '', sets: '', amount: '', kg: '', rpe: '' }
 const SESSION_TYPES = ['Strength','Pilates','Cardio','Mixed']
 
 const BADGE = {
@@ -27,7 +26,6 @@ const BADGE = {
 }
 
 function todayStr() { return new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Brisbane' }) }
-function fmtDate(d) { return new Date(d + 'T12:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' }) }
 function rpeColor(r) { return +r >= 8 ? '#dc2626' : +r >= 6 ? '#d97706' : '#16a34a' }
 
 function sleepOpportunityMinutes(lightsOut, wakeTime) {
@@ -124,6 +122,28 @@ function setStoredActiveSession(session) {
   } catch {}
 }
 
+// Exercise row as stored in the Exercises sheet; the amount goes in reps, seconds or metres by measure.
+function buildExercise(session, { category, name, measure, sets, amount, kg, rpe }) {
+  return {
+    sessionId: session.id, date: session.date, category, name,
+    sets: +sets || 0,
+    reps: measure === 'reps' ? +amount || 0 : 0,
+    seconds: measure === 'seconds' ? +amount || 0 : 0,
+    metres: measure === 'metres' ? +amount || 0 : 0,
+    kg: +kg || 0, rpe: rpe || '',
+  }
+}
+
+const sameExercise = (a, b) => a.sessionId === b.sessionId && a.name === b.name && a.category === b.category &&
+  ['sets', 'reps', 'seconds', 'metres', 'kg'].every(k => (+a[k] || 0) === (+b[k] || 0)) && String(a.rpe || '') === String(b.rpe || '')
+const sameCardio = (a, b) => a.sessionId === b.sessionId && a.type === b.type && (a.zone || '') === (b.zone || '') &&
+  ['duration', 'distance', 'hr', 'calories'].every(k => (+a[k] || 0) === (+b[k] || 0))
+
+function withoutLast(list, pred) {
+  const i = list.findLastIndex(pred)
+  return i === -1 ? list : [...list.slice(0, i), ...list.slice(i + 1)]
+}
+
 function Slider({ label, value, onChange }) {
   return (
     <div className={styles.sliderRow}>
@@ -151,7 +171,14 @@ export default function App() {
   const [sessionType, setSessionType] = useState('Strength')
   const [form, setForm] = useState({ date: todayStr(), name: '', duration: '', rpe: '', notes: '' })
   const [activeSession, setActiveSession] = useState(null)
-  const [exDraft, setExDraft] = useState({ category: 'Push', name: 'Bench press', sets: '', reps: '', kg: '', rpe: '' })
+  const [exDraft, setExDraft] = useState(EMPTY_EX_DRAFT)
+  const [library, setLibrary] = useState([])
+  const [libraryLoaded, setLibraryLoaded] = useState(false)
+  const [programmeRows, setProgrammeRows] = useState([])
+  const [newExOpen, setNewExOpen] = useState(false)
+  const [selectedDay, setSelectedDay] = useState('')
+  const [loadingDay, setLoadingDay] = useState(false)
+  const [busyKey, setBusyKey] = useState(null)
   const [cardioDraft, setCardioDraft] = useState({ type: 'Treadmill', duration: '', distance: '', hr: '', zone: CARDIO_ZONES[0], calories: '' })
   const [loggingEx, setLoggingEx] = useState(false)
   const [loggingCardio, setLoggingCardio] = useState(false)
@@ -175,10 +202,13 @@ export default function App() {
   async function loadAll() {
     setLoading(true)
     try {
-      const [s, e, c, r, p, ci] = await Promise.all([
+      const [s, e, c, r, p, ci, lib, prog] = await Promise.all([
         api('getSessions'), api('getExercises'), api('getCardio'),
         api('getReflections'), api('getProfile'), api('getCheckIns'),
+        api('getLibrary'), api('getProgrammes'),
       ])
+      if (lib.library) { setLibrary(lib.library); setLibraryLoaded(true) }
+      if (prog.programmes) setProgrammeRows(prog.programmes)
       if (s.sessions) setSessions(s.sessions)
       if (e.exercises) setExercises(e.exercises)
       if (c.cardio) setCardio(c.cardio)
@@ -189,12 +219,140 @@ export default function App() {
     setLoading(false)
   }
 
+  const categories = categoriesFrom(library)
+  const programmeDays = listDays(programmeRows)
+  const loadedDay = activeSession?.programme
+  const dayRows = loadedDay ? buildDayRows(programmeRows, loadedDay.programme, loadedDay.day, library) : []
+
+  // Keep the ad-hoc exercise picker pointing at a real library entry for its category.
+  useEffect(() => {
+    if (!library.length) return
+    setExDraft(d => {
+      const names = namesInCategory(library, d.category)
+      return names.includes(d.name) ? d : { ...d, name: names[0] || '' }
+    })
+  }, [library])
+
   function updateExDraft(field, value) {
     setExDraft(d => {
       const updated = { ...d, [field]: value }
-      if (field === 'category') updated.name = EXERCISES[value]?.[0] || ''
+      if (field === 'category') updated.name = namesInCategory(library, value)[0] || ''
       return updated
     })
+  }
+
+  async function addToLibrary(entry) {
+    const res = await api('addLibraryExercise', { exercise: entry })
+    if (res.error) throw new Error(res.error)
+    const saved = res.exercise
+    setLibrary(l => (findLibrary(l, saved.name) ? l : [...l, saved]))
+    return saved
+  }
+
+  // ---- programme day ------------------------------------------------------
+
+  function updateActive(fn) {
+    setActiveSession(a => {
+      if (!a) return a
+      const next = fn(a)
+      setStoredActiveSession(next)
+      return next
+    })
+  }
+
+  function updateProgramme(fn) {
+    updateActive(a => (a.programme ? { ...a, programme: fn(a.programme) } : a))
+  }
+
+  async function renameActiveSession(name) {
+    const session = { id: activeSession.id, date: activeSession.date, name, duration: 0, rpe: '', notes: '', type: activeSession.type }
+    const res = await api('updateSession', { session })
+    if (res.error) throw new Error(res.error)
+    setSessions(s => s.map(x => (x.id === activeSession.id ? { ...x, name } : x)))
+  }
+
+  async function loadProgrammeDay() {
+    const d = listDays(programmeRows).find(x => x.key === selectedDay)
+    if (!d || !activeSession) return
+    setLoadingDay(true)
+    const name = `${d.programme} — ${d.day}`
+    try {
+      await renameActiveSession(name)
+      updateActive(a => ({ ...a, name, programme: { programme: d.programme, day: d.day, originalName: a.name || '', ticked: {}, drafts: {} } }))
+    } catch (e) { alert('Error loading programme day. Please try again.') }
+    setLoadingDay(false)
+  }
+
+  async function changeProgrammeDay() {
+    const p = activeSession?.programme
+    if (!p || Object.keys(p.ticked || {}).length) return
+    try {
+      await renameActiveSession(p.originalName || '')
+      updateActive(a => ({ ...a, name: p.originalName || '', programme: null }))
+      setSelectedDay('')
+    } catch (e) { alert('Error changing day. Please try again.') }
+  }
+
+  function setRowDraft(key, field, value) {
+    updateProgramme(p => {
+      const row = dayRows.find(r => r.key === key)
+      const current = p.drafts?.[key] || (row ? defaultDraft(row) : {})
+      return { ...p, drafts: { ...p.drafts, [key]: { ...current, [field]: value } } }
+    })
+  }
+
+  async function tickRow(row, draft) {
+    if (!activeSession) return
+    setBusyKey(row.key)
+    try {
+      if (row.logAs === 'cardio') {
+        if (!draft.duration) { alert('Enter a duration (minutes) for this cardio block.'); return }
+        const c = { sessionId: activeSession.id, date: activeSession.date, type: draft.name, duration: +draft.duration, distance: draft.distance || '', hr: draft.hr || '', zone: draft.zone || '', calories: draft.calories || '' }
+        const res = await api('saveCardio', { cardio: c })
+        if (res.error) throw new Error(res.error)
+        setCardio(cs => [...cs, c])
+        updateProgramme(p => ({ ...p, ticked: { ...p.ticked, [row.key]: { kind: 'cardio', saved: c } } }))
+      } else {
+        const lib = findLibrary(library, draft.name)
+        if (!lib) { alert(`"${draft.name}" isn't in your exercise library.`); return }
+        if (row.logAs === 'exercise' && !draft.sets) { alert('Please enter at least sets for the exercise.'); return }
+        const category = row.logAs === 'tick' ? 'Mobility' : lib.category
+        const ex = buildExercise(activeSession, { category, name: lib.name, measure: lib.measure, sets: draft.sets, amount: draft.amount, kg: draft.kg, rpe: draft.rpe })
+        const res = await api('saveExercise', { exercise: ex })
+        if (res.error) throw new Error(res.error)
+        setExercises(e => [...e, ex])
+        updateProgramme(p => ({ ...p, ticked: { ...p.ticked, [row.key]: { kind: 'exercise', saved: ex } } }))
+      }
+    } catch (e) { alert('Error saving. Please try again.') }
+    finally { setBusyKey(null) }
+  }
+
+  async function undoRow(row) {
+    const done = activeSession?.programme?.ticked?.[row.key]
+    if (!done) return
+    setBusyKey(row.key)
+    try {
+      const s = done.saved
+      const str = v => (v ? String(v) : '')
+      let draft
+      if (done.kind === 'cardio') {
+        const res = await api('deleteCardio', { cardio: s })
+        if (res.error) throw new Error(res.error)
+        setCardio(cs => withoutLast(cs, c => sameCardio(c, s)))
+        draft = { ...defaultDraft(row), name: s.type, duration: str(s.duration), distance: str(s.distance), hr: str(s.hr), zone: s.zone || '', calories: str(s.calories) }
+      } else {
+        const res = await api('deleteExercise', { exercise: s })
+        if (res.error) throw new Error(res.error)
+        setExercises(es => withoutLast(es, e => sameExercise(e, s)))
+        draft = { ...defaultDraft(row), name: s.name, sets: str(s.sets), amount: str(s.reps || s.seconds || s.metres), kg: str(s.kg), rpe: str(s.rpe) }
+      }
+      updateProgramme(p => {
+        const ticked = { ...p.ticked }
+        delete ticked[row.key]
+        return { ...p, ticked, drafts: { ...p.drafts, [row.key]: draft } }
+      })
+    } catch (e) { alert('Could not undo: ' + e.message + '. You may need to delete the row in the Sheet.') }
+    finally { setBusyKey(null) }
   }
 
   function updateCardioDraft(field, value) {
@@ -217,13 +375,17 @@ export default function App() {
 
   async function logExercise() {
     if (!activeSession) return
-    if (!exDraft.name || !exDraft.sets) { alert('Please enter at least sets for the exercise.'); return }
+    const lib = findLibrary(library, exDraft.name)
+    if (!lib) { alert('Please choose an exercise.'); return }
+    const isMobility = exDraft.category === 'Mobility'
+    if (!isMobility && !exDraft.sets) { alert('Please enter at least sets for the exercise.'); return }
     setLoggingEx(true)
-    const ex = { sessionId: activeSession.id, date: activeSession.date, category: exDraft.category, name: exDraft.name, sets: +exDraft.sets, reps: +exDraft.reps || 0, kg: +exDraft.kg || 0, rpe: exDraft.rpe || '' }
+    const ex = buildExercise(activeSession, { category: exDraft.category, name: lib.name, measure: lib.measure, sets: exDraft.sets, amount: exDraft.amount, kg: exDraft.kg, rpe: exDraft.rpe })
     try {
-      await api('saveExercise', { exercise: ex })
+      const res = await api('saveExercise', { exercise: ex })
+      if (res.error) throw new Error(res.error)
       setExercises(e => [...e, ex])
-      setExDraft(d => ({ ...d, sets: '', reps: '', kg: '', rpe: '' }))
+      setExDraft(d => ({ ...d, sets: '', amount: '', kg: '', rpe: '' }))
     } catch (e) { alert('Error logging exercise. Please try again.') }
     setLoggingEx(false)
   }
@@ -256,7 +418,9 @@ export default function App() {
       setStoredActiveSession(null)
       setForm({ date: todayStr(), name: '', duration: '', rpe: '', notes: '' })
       setSessionType('Strength')
-      setExDraft({ category: 'Push', name: 'Bench press', sets: '', reps: '', kg: '', rpe: '' })
+      setExDraft({ ...EMPTY_EX_DRAFT, name: namesInCategory(library, 'Push')[0] || '' })
+      setSelectedDay('')
+      setNewExOpen(false)
       setCardioDraft({ type: 'Treadmill', duration: '', distance: '', hr: '', zone: CARDIO_ZONES[0], calories: '' })
       setPilatesFocus('Full body')
       setTab('history')
@@ -298,8 +462,8 @@ export default function App() {
       const exs = exercises.filter(e => e.sessionId === s.id)
       const cars = cardio.filter(c => c.sessionId === s.id)
       const ref = reflections.find(r => r.sessionId === s.id)
-      const exStr = exs.map(e => `${e.name} (${e.category}) ${e.sets}x${e.reps}${e.kg ? ' @' + e.kg + 'kg' : ''}${e.rpe ? ' RPE' + e.rpe : ''}`).join(', ')
-      const carStr = cars.map(c => `${c.type} ${c.duration}min${c.distance ? ' ' + c.distance + 'km' : ''}${c.hr ? ' ' + c.hr + 'bpm' : ''}${c.zone ? ' ' + c.zone : ''}${c.calories ? ' ' + c.calories + 'cal' : ''}`).join(', ')
+      const exStr = exs.map(e => `${e.name} (${e.category})${fmtFigures(e) ? ' ' + fmtFigures(e) : ''}`).join(', ')
+      const carStr = cars.map(c => fmtCardio(c)).join(', ')
       const refStr = ref ? ` | Reflection: energy ${ref.energy}/5${ref.notes ? ' — ' + ref.notes : ''}` : ''
       return `${s.date}: ${s.type}${s.name ? ' — ' + s.name : ''} (${s.duration}min, overall RPE ${s.rpe})${s.notes ? ' | ' + s.notes : ''}${exStr ? ' | Exercises: ' + exStr : ''}${carStr ? ' | Cardio: ' + carStr : ''}${refStr}`
     }).join('\n')
@@ -316,8 +480,10 @@ export default function App() {
       const withKg = sets.filter(s => s.kg > 0)
       if (!withKg.length) return null
       const best = withKg.reduce((a, b) => b.kg > a.kg ? b : a)
-      return `${name}: ${best.kg}kg × ${best.sets}×${best.reps}`
+      return `${name}: ${fmtFigures({ ...best, rpe: '' })}`
     }).filter(Boolean).join(', ')
+
+    const programmeStr = programmeContext(programmeRows, library)
 
     const today = todayStr()
     const sevenDaysAgoCi = new Date(); sevenDaysAgoCi.setDate(sevenDaysAgoCi.getDate() - 7)
@@ -337,7 +503,7 @@ export default function App() {
       else break
     }
 
-    return { sessionLines, fatigueStr, bests, checkInLines, hasTodayCheckIn: !!todayCheckInObj, highStressStreak }
+    return { sessionLines, fatigueStr, bests, checkInLines, hasTodayCheckIn: !!todayCheckInObj, highStressStreak, programmeStr }
   }
 
   async function sendChat(msg) {
@@ -348,7 +514,7 @@ export default function App() {
     setChatHistory(newHistory)
     setChatLoading(true)
 
-    const { sessionLines, fatigueStr, bests, checkInLines, hasTodayCheckIn, highStressStreak } = buildContext()
+    const { sessionLines, fatigueStr, bests, checkInLines, hasTodayCheckIn, highStressStreak, programmeStr } = buildContext()
 
     const systemPrompt = `You are Atlas, an experienced personal trainer and wellness coach. Warm but direct. You give specific, actionable advice grounded in your client's actual data.
 
@@ -372,6 +538,11 @@ TRAINING PHILOSOPHY FOR THIS CLIENT:
 - Balance push/pull/legs/core across the week
 - Pilates sessions often run at high RPE and can leave DOMS in the focus area — account for that when planning the next session
 
+ACTIVE PROGRAMME (written by Sharon, the client's PT; format: exercise (sets × prescription, target, rest) [cue]):
+${programmeStr || 'No active programme.'}
+Sessions named "<programme> — <day>" in the training data below are completed programme days.
+Exercises logged with category Mobility are warm-up/mobility work; figures may be blank.
+
 RECENT TRAINING DATA (last 30 sessions):
 ${sessionLines || 'No sessions logged yet.'}
 
@@ -384,6 +555,7 @@ ${bests || 'None recorded yet.'}
 RESPONSE GUIDELINES:
 - Use today's check-in for energy, sleep and stress; only ask about them if no check-in exists for today${hasTodayCheckIn ? '' : ' (none exists for today — ask)'}
 ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStreak} days running — acknowledge this directly and with genuine concern, not just as a reason to adjust training load` : ''}
+- Plan around Sharon's programme, not in place of it: fit other sessions, recovery and extra work around her programme days. If a suggestion would conflict with her programme (swapping, skipping or changing her exercises, loads or volume), say so explicitly and suggest checking with Sharon rather than overriding it
 - Reference their actual data: specific exercises, weights, dates
 - For programme planning give specific exercises, sets, reps and weight suggestions based on their logged bests
 - Keep responses concise unless a detailed plan is requested
@@ -563,6 +735,41 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                   </div>
                 </div>
 
+                {!loadedDay && programmeDays.length > 0 && (
+                  <div className={styles.card}>
+                    <div className={styles.sectionLabel}>Load programme day (optional)</div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <select value={selectedDay} onChange={e => setSelectedDay(e.target.value)} style={{ flex: 1 }}>
+                        <option value="">Choose a day…</option>
+                        {programmeDays.map(d => <option key={d.key} value={d.key}>{d.programme} — {d.day}</option>)}
+                      </select>
+                      <button className={styles.btnPrimary} onClick={loadProgrammeDay} disabled={!selectedDay || loadingDay} style={{ flexShrink: 0 }}>
+                        {loadingDay ? 'Loading…' : 'Load'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {loadedDay && (
+                  <ProgrammeDay
+                    title={`${loadedDay.programme} — ${loadedDay.day}`}
+                    rows={dayRows}
+                    library={library}
+                    categories={categories}
+                    exercises={exercises}
+                    cardio={cardio}
+                    sessionId={activeSession.id}
+                    ticked={loadedDay.ticked || {}}
+                    drafts={loadedDay.drafts || {}}
+                    busyKey={busyKey}
+                    onDraft={setRowDraft}
+                    onTick={tickRow}
+                    onUndo={undoRow}
+                    onAddToLibrary={addToLibrary}
+                    onChangeDay={changeProgrammeDay}
+                  />
+                )}
+
                 {activeSession.type === 'Pilates' && (
                   <div className={styles.card}>
                     <div className={styles.sectionLabel}>Pilates detail</div>
@@ -575,29 +782,50 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                   </div>
                 )}
 
-                {(activeSession.type === 'Strength' || activeSession.type === 'Mixed') && (
+                {(activeSession.type === 'Strength' || activeSession.type === 'Mixed' || loadedDay) && (
                   <div className={styles.card}>
-                    <div className={styles.sectionLabel}>Log an exercise</div>
+                    <div className={styles.sectionLabel}>{loadedDay ? 'Add another exercise' : 'Log an exercise'}</div>
+                    {libraryLoaded && library.length === 0 && (
+                      <p style={{ fontSize: 12, color: '#b91c1c', marginBottom: 8 }}>The ExerciseLibrary tab is empty or missing, so there are no exercises to choose from.</p>
+                    )}
                     <div className={styles.grid2} style={{ marginBottom: 8 }}>
                       <div>
                         <label className={styles.fieldLabel}>Category</label>
                         <select value={exDraft.category} onChange={e => updateExDraft('category', e.target.value)}>
-                          {CATEGORIES.map(c => <option key={c}>{c}</option>)}
+                          {categories.map(c => <option key={c}>{c}</option>)}
                         </select>
                       </div>
                       <div>
                         <label className={styles.fieldLabel}>Exercise</label>
-                        <select value={exDraft.name} onChange={e => updateExDraft('name', e.target.value)}>
-                          {(EXERCISES[exDraft.category] || []).map(ex => <option key={ex}>{ex}</option>)}
+                        <select value={exDraft.name} onChange={e => (e.target.value === '__new__' ? setNewExOpen(true) : updateExDraft('name', e.target.value))}>
+                          {namesInCategory(library, exDraft.category).map(ex => <option key={ex}>{ex}</option>)}
+                          {!exDraft.name && <option value="">—</option>}
+                          <option value="__new__">+ New exercise…</option>
                         </select>
                       </div>
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
-                      <div><label className={styles.fieldLabel}>Sets</label><input type="number" placeholder="3" min="1" value={exDraft.sets} onChange={e => updateExDraft('sets', e.target.value)} /></div>
-                      <div><label className={styles.fieldLabel}>Reps</label><input type="number" placeholder="10" min="1" value={exDraft.reps} onChange={e => updateExDraft('reps', e.target.value)} /></div>
-                      <div><label className={styles.fieldLabel}>kg</label><input type="number" placeholder="0" min="0" step="0.5" value={exDraft.kg} onChange={e => updateExDraft('kg', e.target.value)} /></div>
-                      <div><label className={styles.fieldLabel}>RPE</label><input type="number" placeholder="7" min="1" max="10" value={exDraft.rpe} onChange={e => updateExDraft('rpe', e.target.value)} /></div>
-                    </div>
+                    {newExOpen && (
+                      <NewExercisePanel
+                        library={library}
+                        categories={categories}
+                        defaultCategory={exDraft.category}
+                        onPick={entry => { setExDraft(d => ({ ...d, category: entry.category, name: entry.name })); setNewExOpen(false) }}
+                        onCreate={async entry => { const saved = await addToLibrary(entry); setExDraft(d => ({ ...d, category: saved.category, name: saved.name })); setNewExOpen(false) }}
+                        onCancel={() => setNewExOpen(false)}
+                      />
+                    )}
+                    {(() => {
+                      const measure = measureOf(library, exDraft.name)
+                      const opt = exDraft.category === 'Mobility' ? 'opt.' : null
+                      return (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 8, marginBottom: 10 }}>
+                          <div><label className={styles.fieldLabel}>Sets</label><input type="number" inputMode="numeric" placeholder={opt || '3'} min="1" value={exDraft.sets} onChange={e => updateExDraft('sets', e.target.value)} /></div>
+                          <div><label className={styles.fieldLabel}>{MEASURE_LABEL[measure]}</label><input type="number" inputMode="decimal" placeholder={opt || AMOUNT_PLACEHOLDER[measure]} min="0" value={exDraft.amount} onChange={e => updateExDraft('amount', e.target.value)} /></div>
+                          <div><label className={styles.fieldLabel}>kg</label><input type="number" inputMode="decimal" placeholder={opt || '0'} min="0" step="0.5" value={exDraft.kg} onChange={e => updateExDraft('kg', e.target.value)} /></div>
+                          <div><label className={styles.fieldLabel}>RPE</label><input type="number" inputMode="decimal" placeholder={opt || '7'} min="1" max="10" value={exDraft.rpe} onChange={e => updateExDraft('rpe', e.target.value)} /></div>
+                        </div>
+                      )
+                    })()}
                     <button className={styles.btnPrimary} style={{ width: '100%' }} onClick={logExercise} disabled={loggingEx}>
                       {loggingEx ? 'Logging…' : '+ Log exercise'}
                     </button>
@@ -605,7 +833,7 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                       <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                         {exercises.filter(e => e.sessionId === activeSession.id).map((e, i) => (
                           <span key={i} style={{ fontSize: 11, background: '#f3f4f6', border: '1px solid #e5e7eb', borderRadius: 4, padding: '2px 7px', color: '#555' }}>
-                            {e.name}{e.sets ? ` ${e.sets}×${e.reps}` : ''}{e.kg ? ` @ ${e.kg}kg` : ''}{e.rpe ? ` RPE${e.rpe}` : ''}
+                            {e.name}{fmtFigures(e) ? ' ' + fmtFigures(e) : ''}
                           </span>
                         ))}
                       </div>
@@ -613,7 +841,7 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                   </div>
                 )}
 
-                {(activeSession.type === 'Cardio' || activeSession.type === 'Mixed') && (
+                {(activeSession.type === 'Cardio' || activeSession.type === 'Mixed' || loadedDay) && (
                   <div className={styles.card}>
                     <div className={styles.sectionLabel}>Log cardio</div>
                     <div className={styles.grid2} style={{ marginBottom: 8 }}>
@@ -645,7 +873,7 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                       <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                         {cardio.filter(c => c.sessionId === activeSession.id).map((c, i) => (
                           <span key={i} style={{ fontSize: 11, background: '#ecfdf5', border: '1px solid #d1fae5', borderRadius: 4, padding: '2px 7px', color: '#065f46' }}>
-                            {c.type} {c.duration}min{c.distance ? ' · ' + c.distance + 'km' : ''}{c.hr ? ' · ' + c.hr + 'bpm' : ''}{c.zone ? ' · ' + c.zone : ''}{c.calories ? ' · ' + c.calories + ' cal' : ''}
+                            {fmtCardio(c)}
                           </span>
                         ))}
                       </div>
@@ -701,7 +929,7 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                     <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {exs.map((e, i) => (
                         <span key={i} style={{ fontSize: 11, background: '#f3f4f6', border: '1px solid #e5e7eb', borderRadius: 4, padding: '2px 7px', color: '#555' }}>
-                          {e.name}{e.sets ? ` ${e.sets}×${e.reps}` : ''}{e.kg ? ` @ ${e.kg}kg` : ''}{e.rpe ? ` RPE${e.rpe}` : ''}
+                          {e.name}{fmtFigures(e) ? ' ' + fmtFigures(e) : ''}
                         </span>
                       ))}
                     </div>
@@ -710,7 +938,7 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                     <div style={{ marginTop: 4, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {cars.map((c, i) => (
                         <span key={i} style={{ fontSize: 11, background: '#ecfdf5', border: '1px solid #d1fae5', borderRadius: 4, padding: '2px 7px', color: '#065f46' }}>
-                          {c.type} {c.duration}min{c.distance ? ' · ' + c.distance + 'km' : ''}{c.hr ? ' · ' + c.hr + 'bpm' : ''}{c.zone ? ' · ' + c.zone : ''}{c.calories ? ' · ' + c.calories + ' cal' : ''}
+                          {fmtCardio(c)}
                         </span>
                       ))}
                     </div>
@@ -783,7 +1011,7 @@ ${highStressStreak >= 3 ? `- Stress has been 4/5 or higher for ${highStressStrea
                   <div key={name} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', padding: '9px 0', borderBottom: '1px solid #f0f0f0', fontSize: 13 }}>
                     <span style={{ fontWeight: 500 }}>{name}</span>
                     <span style={{ color: '#888', fontSize: 12 }}>
-                      {sets.length} sets{best ? ` · best ${best.kg}kg × ${best.sets}×${best.reps}` : ''}
+                      {sets.length} sets{best ? ` · best ${fmtFigures({ ...best, rpe: '' })}` : ''}
                       {trend !== null && trend !== 0 && <span style={{ color: trend > 0 ? '#16a34a' : '#dc2626', marginLeft: 5 }}>{trend > 0 ? '+' : ''}{trend}kg</span>}
                     </span>
                   </div>

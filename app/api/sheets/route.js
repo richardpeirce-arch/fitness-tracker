@@ -22,11 +22,12 @@ async function appendRow(sheets, sheetName, values) {
   })
 }
 
+// Whole columns, so reads don't silently stop at row 1000.
 async function getRows(sheets, sheetName) {
   try {
     const res = await sheets.spreadsheets.values.get({
       spreadsheetId: SHEET_ID,
-      range: `${sheetName}!A1:Z1000`,
+      range: `${sheetName}!A:Z`,
     })
     return res.data.values || []
   } catch { return [] }
@@ -35,7 +36,7 @@ async function getRows(sheets, sheetName) {
 async function clearAndWrite(sheets, sheetName, values) {
   await sheets.spreadsheets.values.clear({
     spreadsheetId: SHEET_ID,
-    range: `${sheetName}!A1:Z1000`,
+    range: `${sheetName}!A:Z`,
   })
   if (values.length) {
     await sheets.spreadsheets.values.update({
@@ -45,6 +46,45 @@ async function clearAndWrite(sheets, sheetName, values) {
       requestBody: { values },
     })
   }
+}
+
+function blank(v) {
+  return v === '' || v == null || v === 0 || Number.isNaN(v) ? '' : v
+}
+
+// Exercises: A sessionId, B date, C category, D name, E sets, F reps, G kg, H rpe, I seconds, J metres
+function exerciseRow(e) {
+  return [e.sessionId, e.date, e.category, e.name, blank(e.sets), blank(e.reps), blank(e.kg), e.rpe || '', blank(e.seconds), blank(e.metres)]
+}
+
+// Cardio: A sessionId, B date, C type, D duration, E distance, F hr, G zone, H calories
+function cardioRow(c) {
+  return [c.sessionId, c.date, c.type, c.duration, c.distance || '', c.hr || '', c.zone || '', c.calories || '']
+}
+
+function normaliseMeasure(m) {
+  const v = (m || '').trim().toLowerCase()
+  return v === 'seconds' || v === 'metres' ? v : 'reps'
+}
+
+// Index of the last row whose text columns match exactly and numeric columns match by value.
+function lastMatchingRow(rows, target, textCols, numCols) {
+  const num = v => +v || 0
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i]
+    if (textCols.every(c => (r[c] ?? '') === String(target[c] ?? '')) && numCols.every(c => num(r[c]) === num(target[c]))) return i
+  }
+  return -1
+}
+
+async function deleteSheetRow(sheets, sheetName, rowIndex) {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID, fields: 'sheets.properties(sheetId,title)' })
+  const sheet = meta.data.sheets.find(s => s.properties.title === sheetName)
+  if (!sheet) throw new Error(`Tab ${sheetName} not found`)
+  await sheets.spreadsheets.batchUpdate({
+    spreadsheetId: SHEET_ID,
+    requestBody: { requests: [{ deleteDimension: { range: { sheetId: sheet.properties.sheetId, dimension: 'ROWS', startIndex: rowIndex, endIndex: rowIndex + 1 } } }] },
+  })
 }
 
 export async function POST(request) {
@@ -83,8 +123,7 @@ export async function POST(request) {
     }
 
     if (action === 'saveExercise') {
-      const e = body.exercise
-      await appendRow(sheets, 'Exercises', [e.sessionId, e.date, e.category, e.name, e.sets, e.reps, e.kg, e.rpe || ''])
+      await appendRow(sheets, 'Exercises', exerciseRow(body.exercise))
       return Response.json({ ok: true })
     }
 
@@ -92,15 +131,74 @@ export async function POST(request) {
       const rows = await getRows(sheets, 'Exercises')
       const exercises = rows.map(r => ({
         sessionId: r[0], date: r[1], category: r[2], name: r[3],
-        sets: +r[4], reps: +r[5], kg: +r[6], rpe: r[7] || '',
+        sets: +r[4] || 0, reps: +r[5] || 0, kg: +r[6] || 0, rpe: r[7] || '',
+        seconds: +r[8] || 0, metres: +r[9] || 0,
       }))
       return Response.json({ exercises })
     }
 
-    if (action === 'saveCardio') {
-      const c = body.cardio
-      await appendRow(sheets, 'Cardio', [c.sessionId, c.date, c.type, c.duration, c.distance || '', c.hr || '', c.zone || '', c.calories || ''])
+    // Undo a ticked programme row: delete the last row in this session with identical values.
+    if (action === 'deleteExercise') {
+      const target = exerciseRow(body.exercise)
+      const rows = await getRows(sheets, 'Exercises')
+      const idx = lastMatchingRow(rows, target, [0, 2, 3], [4, 5, 6, 7, 8, 9])
+      if (idx === -1) return Response.json({ error: 'Logged row not found in Exercises sheet' }, { status: 404 })
+      await deleteSheetRow(sheets, 'Exercises', idx)
       return Response.json({ ok: true })
+    }
+
+    if (action === 'saveCardio') {
+      await appendRow(sheets, 'Cardio', cardioRow(body.cardio))
+      return Response.json({ ok: true })
+    }
+
+    if (action === 'deleteCardio') {
+      const target = cardioRow(body.cardio)
+      const rows = await getRows(sheets, 'Cardio')
+      const idx = lastMatchingRow(rows, target, [0, 2, 6], [3, 4, 5, 7])
+      if (idx === -1) return Response.json({ error: 'Logged row not found in Cardio sheet' }, { status: 404 })
+      await deleteSheetRow(sheets, 'Cardio', idx)
+      return Response.json({ ok: true })
+    }
+
+    // ExerciseLibrary tab (no header): A name, B category, C measure
+    if (action === 'getLibrary') {
+      const rows = await getRows(sheets, 'ExerciseLibrary')
+      const library = rows
+        .filter(r => (r[0] || '').trim())
+        .map(r => ({ name: r[0].trim(), category: (r[1] || '').trim(), measure: normaliseMeasure(r[2]) }))
+      return Response.json({ library })
+    }
+
+    if (action === 'addLibraryExercise') {
+      const e = body.exercise || {}
+      const name = (e.name || '').trim().replace(/\s+/g, ' ')
+      if (!name || !e.category) return Response.json({ error: 'Name and category are required' }, { status: 400 })
+      const rows = await getRows(sheets, 'ExerciseLibrary')
+      const existing = rows.find(r => (r[0] || '').trim().toLowerCase() === name.toLowerCase())
+      if (existing) {
+        return Response.json({ exists: true, exercise: { name: existing[0].trim(), category: (existing[1] || '').trim(), measure: normaliseMeasure(existing[2]) } })
+      }
+      const exercise = { name, category: e.category, measure: normaliseMeasure(e.measure) }
+      await appendRow(sheets, 'ExerciseLibrary', [exercise.name, exercise.category, exercise.measure])
+      return Response.json({ ok: true, exercise })
+    }
+
+    // Programmes tab (no header): A programme, B active, C day, D order, E section, F label,
+    // G exercise, H logAs, I sets, J prescription, K target, L rest, M cue, N zone
+    if (action === 'getProgrammes') {
+      const rows = await getRows(sheets, 'Programmes')
+      const programmes = rows
+        .map((r, i) => ({
+          sheetRow: i + 1,
+          programme: (r[0] || '').trim(), active: (r[1] || '').trim(), day: (r[2] || '').trim(),
+          order: (r[3] || '').trim(), section: (r[4] || '').trim(), label: (r[5] || '').trim(),
+          exercise: (r[6] || '').trim(), logAs: (r[7] || '').trim(), sets: (r[8] || '').trim(),
+          prescription: (r[9] || '').trim(), target: (r[10] || '').trim(), rest: (r[11] || '').trim(),
+          cue: (r[12] || '').trim(), zone: (r[13] || '').trim(),
+        }))
+        .filter(p => p.programme && p.day && /^(y|yes|true)$/i.test(p.active))
+      return Response.json({ programmes })
     }
 
     if (action === 'getCardio') {
